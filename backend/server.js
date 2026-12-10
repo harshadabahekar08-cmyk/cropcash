@@ -320,8 +320,12 @@ app.get("/health/meta", async (req, res) => {
   }
 
   try {
-    const [meRes, wabaRes, phoneRes] = await Promise.all([
+    const [meRes, dbgRes, bizRes, wabaRes, phoneRes] = await Promise.all([
       fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id,name`, {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      }),
+      fetch(`https://graph.facebook.com/${apiVersion}/debug_token?input_token=${encodeURIComponent(accessToken)}&access_token=${encodeURIComponent(accessToken)}`),
+      fetch(`https://graph.facebook.com/${apiVersion}/me/businesses?fields=id,name`, {
         headers: { Authorization: `Bearer ${accessToken}` }
       }),
       fetch(`https://graph.facebook.com/${apiVersion}/me/assigned_whatsapp_business_accounts?fields=id,name,phone_numbers{id,display_phone_number,verified_name,status,code_verification_status},subscribed_apps`, {
@@ -333,17 +337,38 @@ app.get("/health/meta", async (req, res) => {
     ]);
 
     const meData = await meRes.json().catch(() => ({}));
+    const dbgData = await dbgRes.json().catch(() => ({}));
+    const bizData = await bizRes.json().catch(() => ({}));
     const wabaData = await wabaRes.json().catch(() => ({}));
     const phoneData = await phoneRes.json().catch(() => ({}));
 
     const assignedWabas = Array.isArray(wabaData?.data) ? wabaData.data : [];
+    const businesses = Array.isArray(bizData?.data) ? bizData.data : [];
     const phoneOk = phoneRes.ok;
+    const tokenMeta = dbgData?.data || null;
 
     return res.status(phoneOk ? 200 : 502).json({
       ok: phoneOk,
       apiVersion,
       configuredPhoneNumberId: maskIdentifier(phoneNumberId),
+      tokenMetadata: tokenMeta
+        ? {
+            type: tokenMeta.type || null,
+            application: tokenMeta.application || null,
+            isValid: Boolean(tokenMeta.is_valid),
+            issuedAt: tokenMeta.issued_at ? new Date(tokenMeta.issued_at * 1000).toISOString() : null,
+            expiresAt: tokenMeta.expires_at ? new Date(tokenMeta.expires_at * 1000).toISOString() : "never",
+            scopes: Array.isArray(tokenMeta.scopes) ? tokenMeta.scopes : [],
+            granularScopes: Array.isArray(tokenMeta.granular_scopes)
+              ? tokenMeta.granular_scopes.map((g) => ({
+                  scope: g.scope,
+                  targetIds: Array.isArray(g.target_ids) ? g.target_ids.map(maskIdentifier) : []
+                }))
+              : []
+          }
+        : sanitizeMetaError(dbgData),
       systemUser: meRes.ok ? { id: maskIdentifier(meData.id), name: meData.name } : sanitizeMetaError(meData),
+      assignedBusinessCount: businesses.length,
       assignedWabaCount: assignedWabas.length,
       wabas: assignedWabas.map((w) => ({
         id: maskIdentifier(w.id),
