@@ -20,6 +20,13 @@ function identifySchemeTopic(text) {
   if (!text || typeof text !== "string") return "general";
   const clean = text.toLowerCase();
 
+  // Direct interactive row IDs from getSchemesInteractive()
+  if (clean.includes("scheme_pm_kisan")) return "pm_kisan";
+  if (clean.includes("scheme_mahadbt")) return "mahadbt";
+  if (clean.includes("scheme_namo")) return "namo_shetkari";
+  if (clean.includes("scheme_pmfby")) return "pmfby";
+  if (clean.includes("scheme_kcc")) return "kcc";
+
   // Namo Shetkari
   if (
     clean.includes("namo shetkari") ||

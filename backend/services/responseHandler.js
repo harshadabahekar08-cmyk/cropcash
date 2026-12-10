@@ -14,6 +14,7 @@ const { getFertilizerAdvisoryResponse } = require("./fertilizerAdvisoryService")
 const { getWeatherAdvisoryResponse } = require("./weatherAdvisoryService");
 const { getCropAdvisoryResponse } = require("./cropAdvisoryService");
 const { getSchemeResponse, identifySchemeTopic } = require("./schemeService");
+const { handlePriceAlertMessage, isPriceAlertIntent, updateUserAlertsLanguage } = require("./priceAlertService");
 const { extractQuantity, extractFarmerVillage } = require("./transportService");
 const {
   resolveContextualEntities,
@@ -59,10 +60,14 @@ const INTENT_KEYWORDS = {
     "government scheme", "govt scheme", "scheme for farmer", "farmer scheme", "farmer yojana",
     "sarkari yojana", "kisan yojana", "kisan subsidy", "farmer subsidy", "kisan ke liye scheme",
     "kisan ke liye subsidy", "scheme", "schemes", "yojana", "yojna", "loan", "kcc", "subsidy", "subsidies",
-    "anudan", "bima", "insurance", "karj", "rin", "pm kisan", "pm-kisan", "pmkisan", "namo shetkari",
-    "fasal bima", "pmfby", "kisan samman nidhi", "samman nidhi", "mahadbt", "maha dbt", "maha-dbt", "dbt portal",
-    "योजना", "सब्सिडी", "ऋण", "कर्ज", "अनुदान", "विमा", "बीमा", "पीएम किसान", "महाडीबीटी", "महा डीबीटी",
-    "नमो शेतकरी", "शेतकरी योजना", "सरकारी योजना", "किसान योजना", "सन्मान निधी", "सम्मान निधि"
+    "anudan", "bima", "insurance", "crop insurance", "pik vima", "pm kisan", "pm-kisan", "pmkisan",
+    "namo shetkari", "namo", "fasal bima", "pmfby", "kisan samman nidhi", "samman nidhi", "mahadbt",
+    "maha dbt", "maha-dbt", "dbt portal", "farmer portal", "kusum", "drip", "sprinkler", "thibak",
+    "tractor", "shet tale", "karj", "rin", "scheme_pm_kisan", "scheme_mahadbt", "scheme_namo",
+    "scheme_pmfby", "scheme_kcc",
+    "योजना", "सब्सिडी", "ऋण", "कर्ज", "अनुदान", "विमा", "बीमा", "पीक विमा", "पीएम किसान", "महाडीबीटी",
+    "महा डीबीटी", "नमो शेतकरी", "शेतकरी योजना", "सरकारी योजना", "किसान योजना", "सन्मान निधी", "सम्मान निधि",
+    "कुसुम", "ठिबक", "ट्रॅक्टर", "ट्रैक्टर", "शेततळे", "पीक कर्ज", "कृषि ऋण"
   ],
   price: [
     "price", "prices", "rate", "rates", "mandi", "bhav", "daam", "market", "cost", "bajarbhav",
@@ -114,7 +119,12 @@ function detectIntent(text, context = null) {
     return "greeting";
   }
 
-  // 2. Check Transport & Net-Return Decision intent
+  // 2. Check Price Alert & Notification intent (excludes government scheme alerts)
+  if (isPriceAlertIntent(text)) {
+    return "price_alert";
+  }
+
+  // 3. Check Transport & Net-Return Decision intent
   if (isTransportDecisionIntent(text) || context?.isStandaloneQuantity || context?.isRecommendationOnly) {
     return "transport_decision";
   }
@@ -287,6 +297,7 @@ async function processIncomingMessage(message, overrideUserId = null) {
       session.activeFeature = null;
       session.step = 0;
       updateSession(userId, { selectedLanguage: chosenLang, lastLanguage: chosenLang, activeFeature: null, step: 0 });
+      updateUserAlertsLanguage(userId, chosenLang);
 
       const menuInteractive = getMainMenuInteractive(chosenLang);
       const safeReply = validateAndSanitizeResponse(MENU_TEXTS[chosenLang].body, chosenLang);
@@ -402,6 +413,9 @@ async function processIncomingMessage(message, overrideUserId = null) {
     // CHECK 3: GREETING (Hi / Hello / Namaste)
     // -------------------------------------------------------------
     if (isGreetingMessage(textBody)) {
+      session.activeFeature = null;
+      session.step = 0;
+      updateSession(userId, { activeFeature: null, step: 0 });
       const prompt = GREETING_TEXTS[lang] || GREETING_TEXTS.en;
       const langInteractive = getLanguageSelectionInteractive(lang);
       return {
@@ -677,7 +691,8 @@ async function processIncomingMessage(message, overrideUserId = null) {
       if (feat === "schemes") {
         session.activeFeature = null;
         session.step = 0;
-        const schemeReply = getSchemeResponse(textBody, lang);
+        const schemeQuery = buttonId ? `${buttonId} ${textBody}` : textBody;
+        const schemeReply = getSchemeResponse(schemeQuery, lang);
         return {
           replyText: validateAndSanitizeResponse(schemeReply, lang),
           lang,
@@ -706,7 +721,7 @@ async function processIncomingMessage(message, overrideUserId = null) {
     // CHECK 6: NATURAL LANGUAGE DOMAIN ROUTING
     // -------------------------------------------------------------
     const context = resolveContextualEntities(userId, textBody);
-    const intent = detectIntent(textBody, context);
+    const intent = detectIntent(buttonId && buttonId.startsWith("scheme_") ? `${buttonId} ${textBody}` : textBody, context);
 
     let rawReply = "";
     let followUpInteractive = undefined;
@@ -728,6 +743,17 @@ async function processIncomingMessage(message, overrideUserId = null) {
       rawReply = getFollowUpResponse(context.session, textBody, lang);
       followUpInteractive = getAfterRequestInteractive(lang);
     }
+    // B2. If intent is Price Alert & Notification
+    else if (intent === "price_alert") {
+      const alertRes = await handlePriceAlertMessage(textBody, lang, userId, {
+        crop: context.mergedCrop,
+        district: context.mergedDistrict
+      });
+      rawReply = alertRes.replyText;
+      if (alertRes.isComplete) {
+        followUpInteractive = getAfterRequestInteractive(lang);
+      }
+    }
     // C. If intent is Transport / Mandi Net-Return Decision
     else if (intent === "transport_decision") {
       rawReply = await getMandiDecisionResponse(textBody, lang, undefined, {
@@ -743,8 +769,9 @@ async function processIncomingMessage(message, overrideUserId = null) {
     }
     // D. If intent is Government Scheme Information
     else if (intent === "scheme") {
-      rawReply = getSchemeResponse(textBody, lang);
-      const topic = identifySchemeTopic(textBody);
+      const schemeQuery = buttonId && buttonId.startsWith("scheme_") ? `${buttonId} ${textBody}` : textBody;
+      rawReply = getSchemeResponse(schemeQuery, lang);
+      const topic = identifySchemeTopic(schemeQuery);
       context.session.lastSubTopic = topic;
       followUpInteractive = getAfterRequestInteractive(lang);
     }

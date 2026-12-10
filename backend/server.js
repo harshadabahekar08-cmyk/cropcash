@@ -1,8 +1,13 @@
 const express = require("express");
 const cors = require("cors");
 const crypto = require("crypto");
+const dns = require("dns");
 const fs = require("fs");
 const path = require("path");
+
+if (typeof dns.setDefaultResultOrder === "function") {
+  dns.setDefaultResultOrder("ipv4first");
+}
 
 // Load .env from backend/.env, root .env, or Render Secret Files (/etc/secrets/.env)
 [
@@ -21,6 +26,7 @@ const path = require("path");
 
 const { processIncomingMessage } = require("./services/responseHandler");
 const { isValidIncomingMessage } = require("./services/safetyValidator");
+const { evaluatePriceAlerts, getAllAlertsSummary } = require("./services/priceAlertService");
 const {
   renderDemoPageHTML,
   generateQRCodeBuffer,
@@ -205,6 +211,21 @@ app.get("/api/chat-link", (req, res) => {
   }
 });
 
+// Price Alerts summary & manual trigger endpoints (zero PII / secrets exposed)
+app.get("/api/alerts", (req, res) => {
+  const alerts = getAllAlertsSummary();
+  res.json({ count: alerts.length, alerts });
+});
+
+app.post("/api/alerts/trigger", async (req, res) => {
+  try {
+    const result = await triggerPriceAlertCycle();
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err?.message || "Failed to evaluate price alerts" });
+  }
+});
+
 // Health check endpoint
 app.get("/health", (req, res) => {
   const verifyToken = getEnvSafe("VERIFY_TOKEN", "WHATSAPP_VERIFY_TOKEN", "META_VERIFY_TOKEN", "WEBHOOK_VERIFY_TOKEN");
@@ -238,6 +259,80 @@ app.get("/health", (req, res) => {
       }
     }
   });
+});
+
+// Non-secret Meta Cloud API connectivity & permissions diagnostic endpoint
+app.get("/health/meta", async (req, res) => {
+  const accessToken = getEnvSafe("ACCESS_TOKEN", "WHATSAPP_ACCESS_TOKEN", "META_ACCESS_TOKEN", "GRAPH_API_TOKEN", "WHATSAPP_TOKEN");
+  const phoneNumberId = getEnvSafe("PHONE_NUMBER_ID", "WHATSAPP_PHONE_NUMBER_ID", "META_PHONE_NUMBER_ID", "PHONE_ID");
+  const apiVersion = (process.env.GRAPH_API_VERSION || "v21.0").trim().replace(/^["']|["']$/g, "");
+
+  if (!accessToken || !phoneNumberId) {
+    return res.status(500).json({
+      ok: false,
+      reason: "Missing ACCESS_TOKEN or PHONE_NUMBER_ID in environment",
+      hasAccessToken: Boolean(accessToken),
+      hasPhoneNumberId: Boolean(phoneNumberId)
+    });
+  }
+
+  try {
+    const [meRes, wabaRes, phoneRes] = await Promise.all([
+      fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id,name`, {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      }),
+      fetch(`https://graph.facebook.com/${apiVersion}/me/assigned_whatsapp_business_accounts?fields=id,name,phone_numbers{id,display_phone_number,verified_name,status,code_verification_status},subscribed_apps`, {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      }),
+      fetch(`https://graph.facebook.com/${apiVersion}/${phoneNumberId}?fields=id,display_phone_number,verified_name,status,code_verification_status`, {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      })
+    ]);
+
+    const meData = await meRes.json().catch(() => ({}));
+    const wabaData = await wabaRes.json().catch(() => ({}));
+    const phoneData = await phoneRes.json().catch(() => ({}));
+
+    const assignedWabas = Array.isArray(wabaData?.data) ? wabaData.data : [];
+    const phoneOk = phoneRes.ok;
+
+    return res.status(phoneOk ? 200 : 502).json({
+      ok: phoneOk,
+      apiVersion,
+      configuredPhoneNumberId: maskIdentifier(phoneNumberId),
+      systemUser: meRes.ok ? { id: maskIdentifier(meData.id), name: meData.name } : sanitizeMetaError(meData),
+      assignedWabaCount: assignedWabas.length,
+      wabas: assignedWabas.map((w) => ({
+        id: maskIdentifier(w.id),
+        name: w.name || null,
+        subscribedAppsCount: Array.isArray(w.subscribed_apps?.data) ? w.subscribed_apps.data.length : 0,
+        phoneNumbers: Array.isArray(w.phone_numbers?.data)
+          ? w.phone_numbers.data.map((p) => ({
+              id: maskIdentifier(p.id),
+              matchesConfiguredId: p.id === phoneNumberId,
+              displayPhoneNumber: p.display_phone_number || null,
+              verifiedName: p.verified_name || null,
+              status: p.status || null,
+              codeVerificationStatus: p.code_verification_status || null
+            }))
+          : []
+      })),
+      phoneAccess: phoneOk
+        ? {
+            id: maskIdentifier(phoneData.id),
+            displayPhoneNumber: phoneData.display_phone_number || null,
+            verifiedName: phoneData.verified_name || null,
+            status: phoneData.status || null,
+            codeVerificationStatus: phoneData.code_verification_status || null
+          }
+        : sanitizeMetaError(phoneData)
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: err?.message || "Failed to reach Meta Graph API"
+    });
+  }
 });
 
 // WhatsApp Webhook Verification
@@ -525,7 +620,7 @@ async function processSingleIncomingMessage(message, containerValue, customFetch
       // Dispatch polite follow-up interactive buttons if present
       if (sendResult.ok && followUpInteractive) {
         console.log(`[WhatsApp API Request] Dispatching follow-up interactive buttons to ${maskPhoneNumber(from)}...`);
-        await sendWhatsAppReply({
+        const followUpResult = await sendWhatsAppReply({
           phoneNumberId,
           accessToken,
           apiVersion,
@@ -533,6 +628,9 @@ async function processSingleIncomingMessage(message, containerValue, customFetch
           interactive: followUpInteractive,
           fetchFn: customFetch
         });
+        if (!followUpResult.ok) {
+          console.warn(`[WhatsApp API Follow-up Warning] HTTP ${followUpResult.status}:`, JSON.stringify(followUpResult.error));
+        }
       }
     }
 
@@ -544,6 +642,10 @@ async function processSingleIncomingMessage(message, containerValue, customFetch
         console.warn("⚠️ Meta Error 131030: Recipient phone number is not registered in Meta Developer Dashboard 'To' list.");
       } else if (sendResult.error?.code === 190) {
         console.warn("⚠️ Meta Error 190: Access token is invalid or expired.");
+      } else if (sendResult.error?.code === 100 && sendResult.error?.error_subcode === 33) {
+        console.warn("⚠️ Meta Error 100/33: PHONE_NUMBER_ID does not exist or System User lacks assigned WhatsApp Business Account (WABA) permission in Meta Business Portfolio.");
+      } else if (sendResult.error?.code === 131026) {
+        console.warn("⚠️ Meta Error 131026: Recipient WhatsApp account is undeliverable.");
       }
 
       // Outbound reply failed! Release lock so subsequent valid retry can succeed
@@ -657,18 +759,61 @@ app.post("/webhook", async (req, res) => {
   });
 });
 
+/**
+ * Evaluates active crop price alerts and dispatches WhatsApp notifications via Meta Cloud API
+ * @param {object} [options]
+ * @returns {Promise<{ evaluated: number, triggered: number, notifications: Array<object> }>}
+ */
+async function triggerPriceAlertCycle(options = {}) {
+  const phoneNumberId = getEnvSafe("PHONE_NUMBER_ID", "WHATSAPP_PHONE_NUMBER_ID", "META_PHONE_NUMBER_ID", "PHONE_ID");
+  const accessToken = getEnvSafe("ACCESS_TOKEN", "WHATSAPP_ACCESS_TOKEN", "META_ACCESS_TOKEN", "GRAPH_API_TOKEN", "WHATSAPP_TOKEN");
+  const apiVersion = (process.env.GRAPH_API_VERSION || "v21.0").trim().replace(/^["']|["']$/g, "");
+  const customFetch = options.fetchFn || fetch;
+
+  const canSend = Boolean(phoneNumberId && accessToken);
+  const sendNotificationFn = canSend
+    ? async ({ to, message }) =>
+        sendWhatsAppReply({
+          phoneNumberId,
+          accessToken,
+          apiVersion,
+          to,
+          replyText: message,
+          fetchFn: customFetch
+        })
+    : null;
+
+  return evaluatePriceAlerts({
+    fetchFn: options.priceFetchFn,
+    sendNotificationFn: options.sendNotificationFn || sendNotificationFn,
+    now: options.now
+  });
+}
+
 const PORT = process.env.PORT || 5000;
+const PRICE_ALERT_INTERVAL_MS = 30 * 60 * 1000;
 
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`CropCash server running on port ${PORT}`);
   });
+
+  const alertTimer = setInterval(() => {
+    triggerPriceAlertCycle().catch((err) => {
+      console.error("[PriceAlert Scheduler] Evaluation failed:", err?.message || err);
+    });
+  }, PRICE_ALERT_INTERVAL_MS);
+  if (typeof alertTimer.unref === "function") {
+    alertTimer.unref();
+  }
 }
 
 module.exports = {
   app,
+  verifyMetaSignature,
   handleIncomingWebhookPayload,
   sendWhatsAppReply,
+  triggerPriceAlertCycle,
   acquireMessageLock,
   markMessageCompleted,
   releaseMessageLock,

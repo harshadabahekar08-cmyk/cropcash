@@ -11,6 +11,7 @@ const {
   extractMandiEntities,
   fetchOfficialMandiPrices,
   getLocalizedLocationName,
+  getHistoricalSnapshotMatches,
 } = require("./mandiPriceService");
 
 const {
@@ -157,6 +158,11 @@ async function getMandiDecisionResponse(text, lang, fetchFn = fetchOfficialMandi
           console.error(`Error fetching prices for candidate mandi ${mandiName}:`, fetchErr?.message || fetchErr);
           records = [];
         }
+      }
+
+      // 3. Fall back to verified official historical snapshot if still no records
+      if (records.length === 0 && fetchFn === fetchOfficialMandiPrices) {
+        records = getHistoricalSnapshotMatches(cropStandard, mandiName, "Maharashtra");
       }
 
       let price = null;

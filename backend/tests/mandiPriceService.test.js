@@ -11,7 +11,9 @@ const {
   fetchOfficialMandiPrices,
   getLocalizedLocationName,
   cleanMarketName,
-  MANDI_API_CACHE
+  MANDI_API_CACHE,
+  OFFICIAL_HISTORICAL_SNAPSHOT,
+  getHistoricalSnapshotMatches
 } = require("../services/mandiPriceService");
 const { processIncomingMessage } = require("../services/responseHandler");
 
@@ -267,6 +269,45 @@ async function runTests() {
     const res2 = await processIncomingMessage(msg2);
     assert(res2.lang === "mr" && res2.intent === "price", "End-to-end Marathi mandi query routing");
     assert(res2.replyText.includes("बुलढाणा") && res2.replyText.includes("₹5850"), "End-to-end Marathi WhatsApp reply contains real Buldhana modal price ₹5850");
+  }
+
+  console.log("\n=== SUITE 7: SMART CACHING & HISTORICAL SNAPSHOT FALLBACK ===");
+  {
+    // 1. Verify 1-hour cache hit
+    const testCacheKey = "Wheat|Indore|||100";
+    const fakeCachedData = [{ commodity: "Wheat", market: "Indore", district: "Indore", modal_price: "2950", min_price: "2700", max_price: "3100", arrival_date: "04/11/2026" }];
+    MANDI_API_CACHE.set(testCacheKey, { timestamp: Date.now() - (10 * 60 * 1000), data: fakeCachedData }); // 10 mins old (< 1 hr)
+    const cachedResult = await fetchOfficialMandiPrices({ commodity: "Wheat", district: "Indore" });
+    assert(cachedResult && cachedResult.length === 1 && cachedResult[0].modal_price === "2950", "1-Hour Cache: Returns cached entry within TTL");
+
+    // 2. Historical snapshot retrieval for Buldhana mandis
+    const khamgaonMatches = getHistoricalSnapshotMatches("Soyabean", "Khamgaon", "Maharashtra");
+    assert(khamgaonMatches.length >= 1 && khamgaonMatches[0].market === "Khamgaon" && khamgaonMatches[0].modal_price === 4750, "Snapshot: Successfully matches Khamgaon Soyabean modal price ₹4,750");
+
+    const chikhliMatches = getHistoricalSnapshotMatches("Soyabean", "Chikhli", "Maharashtra");
+    assert(chikhliMatches.length >= 1 && chikhliMatches[0].market === "Chikhli" && chikhliMatches[0].modal_price === 4600, "Snapshot: Successfully matches Chikhli Soyabean modal price ₹4,600");
+
+    // 3. Formatting distinction: Live vs Verified Historical Record
+    const liveFormatted = formatMandiPriceResponse({
+      records: [{ commodity: "Soyabean", market: "Nagpur", district: "Nagpur", modal_price: 4900, min_price: 4500, max_price: 5100, arrival_date: "04/11/2026", isHistorical: false }],
+      crop: { standardName: "Soyabean" },
+      district: "Nagpur",
+      lang: "en",
+      fallbackType: "direct"
+    });
+    assert(liveFormatted.includes("Live Mandi / Market Price") && !liveFormatted.includes("Agmarknet Archive"), "Formatter: Live record displays 'Live Mandi / Market Price'");
+
+    const historicalFormatted = formatMandiPriceResponse({
+      records: [{ commodity: "Soyabean", market: "Khamgaon", district: "Buldhana", modal_price: 4750, min_price: 4400, max_price: 4850, arrival_date: "04/11/2026", isHistorical: true }],
+      crop: { standardName: "Soyabean" },
+      district: "Khamgaon",
+      lang: "en",
+      fallbackType: "cached_official"
+    });
+    assert(historicalFormatted.includes("Official Mandi Record") && historicalFormatted.includes("Recorded Date") && historicalFormatted.includes("Official live feed is currently busy"), "Formatter: Historical record displays 'Official Mandi Record' and busy note without fake live claim");
+
+    // 4. Data accuracy: Preserves modal_price, min_price, max_price, arrival_date
+    assert(historicalFormatted.includes("4750") && historicalFormatted.includes("4400") && historicalFormatted.includes("4850") && historicalFormatted.includes("04/11/2026"), "Data Accuracy: Modal, Min, Max, and Arrival Date faithfully preserved");
   }
 
   console.log(`\n========================================`);
