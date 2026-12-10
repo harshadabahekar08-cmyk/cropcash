@@ -455,6 +455,108 @@ async function renderDemoPageHTML() {
       line-height: 1.6;
     }
     .ppt-card li { margin-bottom: 6px; }
+    .sim-card {
+      margin-top: 28px;
+      border-radius: 18px;
+      border: 1px solid #cbd5e1;
+      overflow: hidden;
+      background: #efeae2;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.07);
+    }
+    .sim-header {
+      background: #075e54;
+      color: white;
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .sim-header h3 { font-size: 1rem; font-weight: 700; margin: 0; }
+    .sim-header span { font-size: 0.78rem; opacity: 0.88; }
+    .sim-reset {
+      background: rgba(255,255,255,0.18);
+      color: white;
+      border: 1px solid rgba(255,255,255,0.3);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .sim-messages {
+      height: 360px;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .sim-msg {
+      max-width: 86%;
+      padding: 10px 13px;
+      border-radius: 12px;
+      font-size: 0.88rem;
+      line-height: 1.48;
+      white-space: pre-wrap;
+      word-break: break-word;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+    }
+    .sim-msg.bot {
+      align-self: flex-start;
+      background: #ffffff;
+      color: #111827;
+      border-top-left-radius: 4px;
+    }
+    .sim-msg.user {
+      align-self: flex-end;
+      background: #d9fdd3;
+      color: #111827;
+      border-top-right-radius: 4px;
+    }
+    .sim-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .sim-action-btn {
+      background: #f0fdf4;
+      color: #166534;
+      border: 1px solid #86efac;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: left;
+    }
+    .sim-action-btn:hover { background: #dcfce7; }
+    .sim-input-row {
+      display: flex;
+      gap: 8px;
+      padding: 12px;
+      background: #f0f2f5;
+      border-top: 1px solid #d1d5db;
+    }
+    .sim-input-row input {
+      flex: 1;
+      padding: 10px 14px;
+      border-radius: 20px;
+      border: 1px solid #cbd5e1;
+      font-size: 0.9rem;
+      outline: none;
+    }
+    .sim-input-row button {
+      background: #128c7e;
+      color: white;
+      border: none;
+      border-radius: 20px;
+      padding: 10px 18px;
+      font-weight: 700;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -562,6 +664,21 @@ async function renderDemoPageHTML() {
             <li><strong>24/7 Availability:</strong> The backend is deployed on Render Cloud (<code>https://cropcash.onrender.com</code>), which continues operating seamlessly when your personal computer is turned off.</li>
           </ol>
         </div>
+
+        <div class="sim-card" id="liveSimulator">
+          <div class="sim-header">
+            <div>
+              <h3>💬 Live Backend Chat Simulator (Backup &amp; Judge Demo)</h3>
+              <span>Runs directly on CropCash's live Render decision engine</span>
+            </div>
+            <button type="button" class="sim-reset" onclick="resetSim()">Reset</button>
+          </div>
+          <div class="sim-messages" id="simMessages"></div>
+          <form class="sim-input-row" onsubmit="sendSimForm(event)">
+            <input type="text" id="simInput" placeholder="Type 'Hi', 'Soybean price in Buldhana', or 'PM Kisan'..." autocomplete="off">
+            <button type="submit" id="simSendBtn">Send</button>
+          </form>
+        </div>
       </div>
 
       <!-- Right Column: Scannable QR Code & WhatsApp Link -->
@@ -600,11 +717,104 @@ async function renderDemoPageHTML() {
   </div>
 
   <script>
-    function openQuery(promptText) {
-      const phone = "${config.phone}";
-      const url = "https://wa.me/" + phone + "?text=" + encodeURIComponent(promptText);
-      window.open(url, "_blank");
+    let simSessionId = "web_" + Math.random().toString(36).slice(2, 10);
+
+    function appendSimMsg(text, sender, interactive, followUp) {
+      const box = document.getElementById("simMessages");
+      const wrap = document.createElement("div");
+      wrap.className = "sim-msg " + sender;
+      wrap.textContent = text;
+
+      const renderOptions = (payload) => {
+        if (!payload || !payload.action) return;
+        const actions = document.createElement("div");
+        actions.className = "sim-actions";
+        if (payload.type === "list" && Array.isArray(payload.action.sections)) {
+          payload.action.sections.forEach((sec) => {
+            (sec.rows || []).forEach((row) => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "sim-action-btn";
+              btn.textContent = row.title;
+              btn.onclick = () => dispatchSimQuery(row.title, row.id, row.title);
+              actions.appendChild(btn);
+            });
+          });
+        } else if (payload.type === "button" && Array.isArray(payload.action.buttons)) {
+          payload.action.buttons.forEach((b) => {
+            if (!b.reply) return;
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "sim-action-btn";
+            btn.textContent = b.reply.title;
+            btn.onclick = () => dispatchSimQuery(b.reply.title, b.reply.id, b.reply.title);
+            actions.appendChild(btn);
+          });
+        }
+        if (actions.children.length > 0) wrap.appendChild(actions);
+      };
+
+      if (sender === "bot") {
+        renderOptions(interactive);
+        renderOptions(followUp);
+      }
+
+      box.appendChild(wrap);
+      box.scrollTop = box.scrollHeight;
     }
+
+    async function dispatchSimQuery(text, buttonId, title) {
+      appendSimMsg(text, "user");
+      const btn = document.getElementById("simSendBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/demo/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: text,
+            buttonId: buttonId || "",
+            title: title || text,
+            sessionId: simSessionId
+          })
+        });
+        const data = await res.json();
+        if (data && data.ok) {
+          appendSimMsg(data.replyText, "bot", data.interactive, data.followUpInteractive);
+        } else {
+          appendSimMsg("Sorry, could not process that request right now.", "bot");
+        }
+      } catch (err) {
+        appendSimMsg("Network error reaching CropCash backend.", "bot");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function sendSimForm(e) {
+      e.preventDefault();
+      const input = document.getElementById("simInput");
+      const text = (input.value || "").trim();
+      if (!text) return;
+      input.value = "";
+      dispatchSimQuery(text);
+    }
+
+    function resetSim() {
+      simSessionId = "web_" + Math.random().toString(36).slice(2, 10);
+      document.getElementById("simMessages").innerHTML = "";
+      dispatchSimQuery("Hi");
+    }
+
+    function openQuery(promptText) {
+      dispatchSimQuery(promptText);
+      const simEl = document.getElementById("liveSimulator");
+      if (simEl) simEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      dispatchSimQuery("Hi");
+    });
   </script>
 </body>
 </html>`;

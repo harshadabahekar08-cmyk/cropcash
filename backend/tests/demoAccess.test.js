@@ -102,8 +102,10 @@ async function runTests() {
     assert.ok(routes.includes("/demo"), "/demo route must be registered");
     assert.ok(routes.includes("/api/qr"), "/api/qr route must be registered");
     assert.ok(routes.includes("/api/chat-link"), "/api/chat-link route must be registered");
+    assert.ok(routes.includes("/api/demo/chat"), "/api/demo/chat fallback demo route must be registered");
     assert.ok(routes.includes("/health"), "/health route must be registered");
     assert.ok(routes.includes("/webhook"), "/webhook route must be registered");
+    assert.ok(routes.includes("/health/meta"), "/health/meta route must be registered");
   });
 
   console.log("\n========================================");

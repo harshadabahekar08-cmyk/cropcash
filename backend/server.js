@@ -211,6 +211,49 @@ app.get("/api/chat-link", (req, res) => {
   }
 });
 
+// Live Fallback Interactive Web Demo API (uses real CropCash responseHandler pipeline)
+app.post("/api/demo/chat", async (req, res) => {
+  try {
+    const rawMessage = typeof req.body?.message === "string" ? req.body.message.trim().slice(0, 1000) : "";
+    const buttonId = typeof req.body?.buttonId === "string" ? req.body.buttonId.trim().slice(0, 200) : "";
+    const title = typeof req.body?.title === "string" ? req.body.title.trim().slice(0, 200) : rawMessage;
+    const rawSession = typeof req.body?.sessionId === "string" ? req.body.sessionId.replace(/[^0-9A-Za-z_]/g, "") : "";
+    const userId = rawSession ? `demo_${rawSession.slice(0, 32)}` : "demo_web_visitor";
+
+    if (!rawMessage && !buttonId) {
+      return res.status(400).json({ ok: false, error: "Message or button selection is required" });
+    }
+
+    const incomingMsg = buttonId
+      ? {
+          from: userId,
+          type: "interactive",
+          interactive: buttonId.startsWith("btn_")
+            ? { type: "button_reply", button_reply: { id: buttonId, title: title || rawMessage } }
+            : { type: "list_reply", list_reply: { id: buttonId, title: title || rawMessage } }
+        }
+      : {
+          from: userId,
+          type: "text",
+          text: { body: rawMessage }
+        };
+
+    const result = await processIncomingMessage(incomingMsg, userId);
+    return res.json({
+      ok: true,
+      replyText: result.replyText,
+      lang: result.lang,
+      type: result.type,
+      intent: result.intent || null,
+      interactive: result.interactive || null,
+      followUpInteractive: result.followUpInteractive || null
+    });
+  } catch (err) {
+    console.error("[Demo Chat Error]:", err?.message || err);
+    return res.status(500).json({ ok: false, error: "Unable to process demo query" });
+  }
+});
+
 // Price Alerts summary & manual trigger endpoints (zero PII / secrets exposed)
 app.get("/api/alerts", (req, res) => {
   const alerts = getAllAlertsSummary();
