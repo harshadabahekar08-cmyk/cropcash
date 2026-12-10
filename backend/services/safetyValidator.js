@@ -79,6 +79,10 @@ function isValidIncomingMessage(message) {
   if (message.from !== undefined && typeof message.from !== "string") {
     return false;
   }
+  const ignoredTypes = new Set(["reaction", "ephemeral", "system", "unsupported", "request_welcome"]);
+  if (typeof message.type === "string" && ignoredTypes.has(message.type.toLowerCase())) {
+    return false;
+  }
   const hasType = typeof message.type === "string";
   const hasPayload = Boolean(
     message.text ||

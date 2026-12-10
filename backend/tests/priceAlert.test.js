@@ -17,7 +17,8 @@ const {
 } = require("../services/priceAlertService");
 const { processIncomingMessage, detectIntent } = require("../services/responseHandler");
 const { resetSession } = require("../services/conversationStateService");
-const { triggerPriceAlertCycle, handleIncomingWebhookPayload, verifyMetaSignature, app } = require("../server");
+const { triggerPriceAlertCycle, handleIncomingWebhookPayload, verifyMetaSignature, sanitizeTokenString, app } = require("../server");
+const { isValidIncomingMessage } = require("../services/safetyValidator");
 
 let passed = 0;
 let total = 0;
@@ -241,6 +242,16 @@ async function runTests() {
     assert.strictEqual(verifyMetaSignature({ headers: { "x-hub-signature-256": "sha256=" + "0".repeat(64) }, rawBody }), false);
     if (origSecret === undefined) delete process.env.APP_SECRET;
     else process.env.APP_SECRET = origSecret;
+  });
+
+  await test("isValidIncomingMessage ignores non-actionable reaction/system payloads", async () => {
+    assert.strictEqual(isValidIncomingMessage({ from: "919800001155", type: "reaction", reaction: { emoji: "👍" } }), false);
+    assert.strictEqual(isValidIncomingMessage({ from: "919800001155", type: "unsupported" }), false);
+    assert.strictEqual(isValidIncomingMessage({ from: "919800001155", type: "text", text: { body: "Hi" } }), true);
+  });
+
+  await test("sanitizeTokenString strips quotes, newlines, and Bearer prefix", async () => {
+    assert.strictEqual(sanitizeTokenString(' "Bearer ABC_123\r\n" '), "ABC_123");
   });
 
   PRICE_ALERTS.clear();

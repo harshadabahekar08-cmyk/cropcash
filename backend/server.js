@@ -72,6 +72,33 @@ function getEnvSafe(...keys) {
   return "";
 }
 
+function sanitizeTokenString(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  return raw
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .replace(/^Bearer\s+/i, "")
+    .replace(/[\r\n]+/g, "")
+    .trim();
+}
+
+const ACCESS_TOKEN_KEYS = ["ACCESS_TOKEN", "WHATSAPP_ACCESS_TOKEN", "META_ACCESS_TOKEN", "GRAPH_API_TOKEN", "WHATSAPP_TOKEN"];
+const PHONE_NUMBER_KEYS = ["PHONE_NUMBER_ID", "WHATSAPP_PHONE_NUMBER_ID", "META_PHONE_NUMBER_ID", "PHONE_ID"];
+let preferredAccessTokenKey = null;
+
+function getEnvCandidates(keys) {
+  const results = [];
+  const seenValues = new Set();
+  for (const key of keys) {
+    const val = sanitizeTokenString(getEnvSafe(key));
+    if (val) {
+      results.push({ key, value: val, isDuplicateValue: seenValues.has(val) });
+      seenValues.add(val);
+    }
+  }
+  return results;
+}
+
 // Normalize aliases into standard keys on process.env so all sub-services have them
 const standardKeyAliases = {
   VERIFY_TOKEN: ["WHATSAPP_VERIFY_TOKEN", "META_VERIFY_TOKEN", "WEBHOOK_VERIFY_TOKEN"],
@@ -306,20 +333,54 @@ app.get("/health", (req, res) => {
 
 // Non-secret Meta Cloud API connectivity & permissions diagnostic endpoint
 app.get("/health/meta", async (req, res) => {
-  const accessToken = getEnvSafe("ACCESS_TOKEN", "WHATSAPP_ACCESS_TOKEN", "META_ACCESS_TOKEN", "GRAPH_API_TOKEN", "WHATSAPP_TOKEN");
-  const phoneNumberId = getEnvSafe("PHONE_NUMBER_ID", "WHATSAPP_PHONE_NUMBER_ID", "META_PHONE_NUMBER_ID", "PHONE_ID");
+  const tokenCandidates = getEnvCandidates(ACCESS_TOKEN_KEYS);
+  const phoneCandidates = getEnvCandidates(PHONE_NUMBER_KEYS);
   const apiVersion = (process.env.GRAPH_API_VERSION || "v21.0").trim().replace(/^["']|["']$/g, "");
 
-  if (!accessToken || !phoneNumberId) {
+  if (tokenCandidates.length === 0 || phoneCandidates.length === 0) {
     return res.status(500).json({
       ok: false,
       reason: "Missing ACCESS_TOKEN or PHONE_NUMBER_ID in environment",
-      hasAccessToken: Boolean(accessToken),
-      hasPhoneNumberId: Boolean(phoneNumberId)
+      hasAccessToken: tokenCandidates.length > 0,
+      hasPhoneNumberId: phoneCandidates.length > 0
     });
   }
 
+  let accessToken = tokenCandidates[0].value;
+  let activeTokenKey = tokenCandidates[0].key;
+  const phoneNumberId = phoneCandidates[0].value;
+
   try {
+    // If multiple distinct access token aliases exist, prefer one with WABA access
+    const distinctTokens = tokenCandidates.filter((c) => !c.isDuplicateValue);
+    const aliasDiagnostics = [];
+
+    for (const candidate of distinctTokens) {
+      const [dbgR, wabaR] = await Promise.all([
+        fetch(`https://graph.facebook.com/${apiVersion}/debug_token?input_token=${encodeURIComponent(candidate.value)}&access_token=${encodeURIComponent(candidate.value)}`),
+        fetch(`https://graph.facebook.com/${apiVersion}/me/assigned_whatsapp_business_accounts?fields=id,name`, {
+          headers: { Authorization: `Bearer ${candidate.value}` }
+        })
+      ]);
+      const dbgJ = await dbgR.json().catch(() => ({}));
+      const wabaJ = await wabaR.json().catch(() => ({}));
+      const wabaCount = Array.isArray(wabaJ?.data) ? wabaJ.data.length : 0;
+      aliasDiagnostics.push({
+        key: candidate.key,
+        length: candidate.value.length,
+        isValid: Boolean(dbgJ?.data?.is_valid),
+        issuedAt: dbgJ?.data?.issued_at ? new Date(dbgJ.data.issued_at * 1000).toISOString() : null,
+        assignedWabaCount: wabaCount
+      });
+      if (wabaCount > 0) {
+        preferredAccessTokenKey = candidate.key;
+        if (activeTokenKey === tokenCandidates[0].key) {
+          accessToken = candidate.value;
+          activeTokenKey = candidate.key;
+        }
+      }
+    }
+
     const [meRes, dbgRes, bizRes, wabaRes, phoneRes] = await Promise.all([
       fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id,name`, {
         headers: { Authorization: `Bearer ${accessToken}` }
@@ -350,6 +411,9 @@ app.get("/health/meta", async (req, res) => {
     return res.status(phoneOk ? 200 : 502).json({
       ok: phoneOk,
       apiVersion,
+      activeTokenKey,
+      presentAccessTokenKeys: aliasDiagnostics,
+      presentPhoneNumberKeys: phoneCandidates.map((p) => ({ key: p.key, maskedId: maskIdentifier(p.value) })),
       configuredPhoneNumberId: maskIdentifier(phoneNumberId),
       tokenMetadata: tokenMeta
         ? {
@@ -644,7 +708,15 @@ async function processSingleIncomingMessage(message, containerValue, customFetch
       getEnvSafe("PHONE_NUMBER_ID", "WHATSAPP_PHONE_NUMBER_ID", "META_PHONE_NUMBER_ID", "PHONE_ID")
     ).trim().replace(/^["']|["']$/g, "");
 
-    accessToken = getEnvSafe("ACCESS_TOKEN", "WHATSAPP_ACCESS_TOKEN", "META_ACCESS_TOKEN", "GRAPH_API_TOKEN", "WHATSAPP_TOKEN");
+    const distinctTokens = getEnvCandidates(ACCESS_TOKEN_KEYS).filter((c) => !c.isDuplicateValue);
+    if (preferredAccessTokenKey) {
+      const idx = distinctTokens.findIndex((t) => t.key === preferredAccessTokenKey);
+      if (idx > 0) {
+        const [pref] = distinctTokens.splice(idx, 1);
+        distinctTokens.unshift(pref);
+      }
+    }
+    accessToken = distinctTokens[0]?.value || "";
 
     if (!phoneNumberId || !accessToken) {
       if (!phoneNumberId) {
@@ -661,43 +733,62 @@ async function processSingleIncomingMessage(message, containerValue, customFetch
     const { replyText, lang, type, intent, interactive, followUpInteractive } = await processIncomingMessage(message, from);
     console.log(`[Response Generated] Language: ${lang} | Intent: ${intent || "N/A"} | Length: ${replyText ? replyText.length : 0} chars | Interactive: ${Boolean(interactive || followUpInteractive)}`);
 
-    // Send Reply to WhatsApp Cloud API
+    // Send Reply to WhatsApp Cloud API (if primary alias fails 400/401 and another distinct token alias exists, fail over)
     let sendResult = { ok: true, status: 200, messageId: null };
-
-    if (interactive) {
-      console.log(`[WhatsApp API Request] Dispatching interactive message to ${maskPhoneNumber(from)} via Phone ID: ${maskIdentifier(phoneNumberId)}...`);
-      sendResult = await sendWhatsAppReply({
-        phoneNumberId,
-        accessToken,
-        apiVersion,
-        to: from,
-        interactive,
-        fetchFn: customFetch
-      });
-    } else if (replyText) {
-      console.log(`[WhatsApp API Request] Dispatching reply to ${maskPhoneNumber(from)} via Phone ID: ${maskIdentifier(phoneNumberId)}...`);
-      sendResult = await sendWhatsAppReply({
-        phoneNumberId,
-        accessToken,
-        apiVersion,
-        to: from,
-        replyText,
-        fetchFn: customFetch
-      });
-
-      // Dispatch polite follow-up interactive buttons if present
-      if (sendResult.ok && followUpInteractive) {
-        console.log(`[WhatsApp API Request] Dispatching follow-up interactive buttons to ${maskPhoneNumber(from)}...`);
-        const followUpResult = await sendWhatsAppReply({
+    const dispatchWithToken = async (tok) => {
+      if (interactive) {
+        return sendWhatsAppReply({
           phoneNumberId,
-          accessToken,
+          accessToken: tok,
           apiVersion,
           to: from,
-          interactive: followUpInteractive,
+          interactive,
           fetchFn: customFetch
         });
-        if (!followUpResult.ok) {
-          console.warn(`[WhatsApp API Follow-up Warning] HTTP ${followUpResult.status}:`, JSON.stringify(followUpResult.error));
+      }
+      if (replyText) {
+        const primary = await sendWhatsAppReply({
+          phoneNumberId,
+          accessToken: tok,
+          apiVersion,
+          to: from,
+          replyText,
+          fetchFn: customFetch
+        });
+        if (primary.ok && followUpInteractive) {
+          console.log(`[WhatsApp API Request] Dispatching follow-up interactive buttons to ${maskPhoneNumber(from)}...`);
+          const followUpResult = await sendWhatsAppReply({
+            phoneNumberId,
+            accessToken: tok,
+            apiVersion,
+            to: from,
+            interactive: followUpInteractive,
+            fetchFn: customFetch
+          });
+          if (!followUpResult.ok) {
+            console.warn(`[WhatsApp API Follow-up Warning] HTTP ${followUpResult.status}:`, JSON.stringify(followUpResult.error));
+          }
+        }
+        return primary;
+      }
+      return { ok: true, status: 200, messageId: null };
+    };
+
+    if (interactive || replyText) {
+      console.log(`[WhatsApp API Request] Dispatching ${interactive ? "interactive message" : "reply"} to ${maskPhoneNumber(from)} via Phone ID: ${maskIdentifier(phoneNumberId)}...`);
+      sendResult = await dispatchWithToken(accessToken);
+
+      if (!sendResult.ok && (sendResult.status === 400 || sendResult.status === 401) && distinctTokens.length > 1) {
+        for (let i = 1; i < distinctTokens.length; i++) {
+          const alt = distinctTokens[i];
+          console.warn(`[WhatsApp Auth Failover] Primary token failed (${sendResult.status}); trying alternate alias ${alt.key}...`);
+          const altRes = await dispatchWithToken(alt.value);
+          if (altRes.ok) {
+            preferredAccessTokenKey = alt.key;
+            accessToken = alt.value;
+            sendResult = altRes;
+            break;
+          }
         }
       }
     }
@@ -879,6 +970,7 @@ if (require.main === module) {
 module.exports = {
   app,
   verifyMetaSignature,
+  sanitizeTokenString,
   handleIncomingWebhookPayload,
   sendWhatsAppReply,
   triggerPriceAlertCycle,
