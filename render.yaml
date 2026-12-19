@@ -22,3 +22,5 @@ services:
         sync: false
       - key: GRAPH_API_VERSION
         value: v21.0
+      - key: PUBLIC_WHATSAPP_PHONE
+        value: "919423984463"

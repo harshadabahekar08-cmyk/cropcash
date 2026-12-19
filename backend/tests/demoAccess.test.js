@@ -36,6 +36,30 @@ async function runTests() {
     assert.ok(config.chatLink.includes(encodeURIComponent(config.prefilledMessage)), "Link must include URL-encoded prefilled message");
   });
 
+  await test("1b. PUBLIC_WHATSAPP_PHONE takes precedence and formats +91 94239 84463 cleanly", async () => {
+    const prevPublic = process.env.PUBLIC_WHATSAPP_PHONE;
+    const prevAlt = process.env.WHATSAPP_PHONE_NUMBER;
+    const prevVerified = process.env.WHATSAPP_PRODUCTION_VERIFIED;
+    try {
+      process.env.PUBLIC_WHATSAPP_PHONE = "919423984463";
+      process.env.WHATSAPP_PHONE_NUMBER = "15556692938";
+      delete process.env.WHATSAPP_PRODUCTION_VERIFIED;
+      const cfg = getWhatsAppPublicConfig();
+      assert.strictEqual(cfg.phone, "919423984463");
+      assert.strictEqual(cfg.displayPhone, "+91 94239 84463");
+      assert.strictEqual(cfg.isTestNumber, false);
+      assert.strictEqual(cfg.isProductionVerified, false);
+      assert.ok(cfg.chatLink.startsWith("https://wa.me/919423984463?"));
+    } finally {
+      if (prevPublic === undefined) delete process.env.PUBLIC_WHATSAPP_PHONE;
+      else process.env.PUBLIC_WHATSAPP_PHONE = prevPublic;
+      if (prevAlt === undefined) delete process.env.WHATSAPP_PHONE_NUMBER;
+      else process.env.WHATSAPP_PHONE_NUMBER = prevAlt;
+      if (prevVerified === undefined) delete process.env.WHATSAPP_PRODUCTION_VERIFIED;
+      else process.env.WHATSAPP_PRODUCTION_VERIFIED = prevVerified;
+    }
+  });
+
   await test("2. Generates high-resolution PNG buffer with valid PNG signature", async () => {
     const buffer = await generateQRCodeBuffer(400);
     assert.ok(Buffer.isBuffer(buffer), "Should return a Buffer");

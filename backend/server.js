@@ -231,6 +231,8 @@ app.get("/api/qr", async (req, res) => {
 // WhatsApp Link & Configuration details API
 app.get("/api/chat-link", (req, res) => {
   try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
     const config = getWhatsAppPublicConfig();
     res.json(config);
   } catch (err) {

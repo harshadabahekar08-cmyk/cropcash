@@ -10,7 +10,7 @@ const PREFILLED_MESSAGE = "Hello CropCash, I want to explore your farming assist
 
 /**
  * Resolves the active WhatsApp public phone number
- * @returns {{ phone: string, displayPhone: string, isTestNumber: boolean, chatLink: string, prefilledMessage: string }}
+ * @returns {{ phone: string, displayPhone: string, isTestNumber: boolean, isProductionVerified: boolean, chatLink: string, prefilledMessage: string }}
  */
 function getWhatsAppPublicConfig() {
   const envPhone = (
@@ -20,14 +20,14 @@ function getWhatsAppPublicConfig() {
     ""
   ).replace(/[^0-9]/g, "");
 
-  // If explicitly configured, use it; otherwise fallback to the registered Meta Cloud API test number (15556692938)
-  const phone = envPhone || "15556692938";
+  // Prefer explicit env configuration (PUBLIC_WHATSAPP_PHONE first); otherwise default to restored CropCash business number
+  const phone = envPhone.length >= 10 ? envPhone : "919423984463";
   const isTestNumber = phone.startsWith("1555");
+  const isProductionVerified =
+    !isTestNumber && process.env.WHATSAPP_PRODUCTION_VERIFIED === "true";
 
   let displayPhone = `+${phone}`;
-  if (phone === "15556692938") {
-    displayPhone = "+1 (555) 669-2938";
-  } else if (phone.length === 12 && phone.startsWith("91")) {
+  if (phone.length === 12 && phone.startsWith("91")) {
     displayPhone = `+91 ${phone.slice(2, 7)} ${phone.slice(7)}`;
   }
 
@@ -38,6 +38,7 @@ function getWhatsAppPublicConfig() {
     phone,
     displayPhone,
     isTestNumber,
+    isProductionVerified,
     chatLink,
     prefilledMessage: PREFILLED_MESSAGE
   };
@@ -112,11 +113,20 @@ async function renderDemoPageHTML() {
       </div>
     </div>
     `
-    : `
+    : config.isProductionVerified
+      ? `
     <div class="prod-notice-badge">
       <div class="notice-icon">✅</div>
       <div class="notice-content">
         <strong>Production WhatsApp Online:</strong> This chatbot is live on <code>${config.displayPhone}</code> and open to all public WhatsApp users!
+      </div>
+    </div>
+    `
+      : `
+    <div class="test-notice-badge">
+      <div class="notice-icon">ℹ️</div>
+      <div class="notice-content">
+        <strong>WhatsApp Number Configured:</strong> Direct WhatsApp links target <code>${config.displayPhone}</code>. End-to-end automated reply verification is still pending.
       </div>
     </div>
     `;
